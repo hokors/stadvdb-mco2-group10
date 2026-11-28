@@ -4,7 +4,7 @@ const db = require('./db');
 const { fragmentNode, writeTarget, replicaOf } = require('./router');
 const replication = require('./replication');
 
-const PAYMENT_TYPES = ['Credit card', 'Cash', 'No charge', 'Dispute', 'Unknown', 'Voided trip'];
+const PAYMENT_TYPES = ['Credit card', 'Cash', 'No charge', 'Dispute', 'Unknown', 'Unknown / Unspecified', 'Voided trip'];
 const COLUMNS = 'ride_id, pickup_datetime, pickup_borough, pickup_zone, trip_distance, fare_amount, payment_type';
 
 // ---------------------------------------------------------------------------
