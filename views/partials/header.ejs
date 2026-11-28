@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NYC Taxi Rides - MCO2 Group 10</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/rides">NYC Taxi Rides</a>
+  <nav>
+    <a href="/rides">Search</a>
+    <a href="/rides/new">Add ride</a>
+    <a href="/reports">Reports</a>
+    <a href="/status">Status</a>
+  </nav>
+</header>
+<main>
+<% if (msg) { %><div class="flash ok"><%= msg %></div><% } %>
+<% if (warn) { %><div class="flash warn"><%= warn %></div><% } %>

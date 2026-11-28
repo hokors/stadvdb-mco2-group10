@@ -1,0 +1,54 @@
+<%- include('partials/header') %>
+<h1>Search rides</h1>
+
+<form class="filters" method="get" action="/rides">
+  <label>Ride ID <input type="number" name="ride_id" value="<%= filters.ride_id || '' %>"></label>
+  <label>Borough
+    <select name="borough">
+      <option value="">Any</option>
+      <% BOROUGHS.forEach(b => { %><option <%= filters.borough === b ? 'selected' : '' %>><%= b %></option><% }) %>
+    </select>
+  </label>
+  <label>Zone <input type="text" name="zone" value="<%= filters.zone || '' %>" placeholder="e.g. Midtown"></label>
+  <label>Payment
+    <select name="payment_type">
+      <option value="">Any</option>
+      <% PAYMENT_TYPES.forEach(p => { %><option <%= filters.payment_type === p ? 'selected' : '' %>><%= p %></option><% }) %>
+    </select>
+  </label>
+  <label>From <input type="date" name="date_from" value="<%= filters.date_from || '' %>"></label>
+  <label>To <input type="date" name="date_to" value="<%= filters.date_to || '' %>"></label>
+  <button type="submit">Search</button>
+  <a class="btn-link" href="/rides">Clear</a>
+</form>
+
+<p class="muted"><%= total.toLocaleString() %> rides found</p>
+
+<table>
+  <thead>
+    <tr><th>Ride ID</th><th>Pickup time</th><th>Borough</th><th>Zone</th><th class="num">Distance (mi)</th><th class="num">Fare ($)</th><th>Payment</th></tr>
+  </thead>
+  <tbody>
+  <% if (!rows.length) { %>
+    <tr><td colspan="7" class="muted">No rides match.</td></tr>
+  <% } %>
+  <% rows.forEach(r => { %>
+    <tr>
+      <td><a href="/rides/<%= r.ride_id %>"><%= r.ride_id %></a></td>
+      <td><%= r.pickup_datetime %></td>
+      <td><%= r.pickup_borough %></td>
+      <td><%= r.pickup_zone %></td>
+      <td class="num"><%= Number(r.trip_distance).toFixed(2) %></td>
+      <td class="num"><%= Number(r.fare_amount).toFixed(2) %></td>
+      <td><%= r.payment_type %></td>
+    </tr>
+  <% }) %>
+  </tbody>
+</table>
+
+<div class="pager">
+  <% if (page > 1) { %><a href="/rides?<%= filterQs %>&page=<%= page - 1 %>">&larr; Previous</a><% } %>
+  <span>Page <%= page %> of <%= Math.max(1, Math.ceil(total / pageSize)) %></span>
+  <% if (page * pageSize < total) { %><a href="/rides?<%= filterQs %>&page=<%= page + 1 %>">Next &rarr;</a><% } %>
+</div>
+<%- include('partials/footer') %>

@@ -1,0 +1,57 @@
+<%- include('partials/header') %>
+<h1><%= isNew ? 'Add a ride' : `Ride ${ride.ride_id}` %></h1>
+
+<% if (error) { %><div class="flash err"><%= error %></div><% } %>
+
+<form class="card" method="post" action="<%= isNew ? '/rides' : `/rides/${ride.ride_id}` %>">
+  <label>Pickup date and time
+    <input type="datetime-local" name="pickup_datetime" step="1" required
+           value="<%= (ride.pickup_datetime || '').replace(' ', 'T') %>">
+  </label>
+
+  <label>Borough
+    <% if (isNew) { %>
+      <select name="pickup_borough" required>
+        <option value="">Choose…</option>
+        <% BOROUGHS.forEach(b => { %><option <%= ride.pickup_borough === b ? 'selected' : '' %>><%= b %></option><% }) %>
+      </select>
+    <% } else { %>
+      <input type="text" value="<%= ride.pickup_borough %>" disabled>
+      <small class="muted">Borough can't be changed after a ride is created.</small>
+    <% } %>
+  </label>
+
+  <label>Pickup zone
+    <input type="text" name="pickup_zone" list="zones" required value="<%= ride.pickup_zone || '' %>">
+    <datalist id="zones">
+      <% zones.forEach(z => { %><option value="<%= z.pickup_zone %>"><%= z.pickup_borough %></option><% }) %>
+    </datalist>
+  </label>
+
+  <label>Trip distance (miles)
+    <input type="number" name="trip_distance" step="0.01" min="0" required value="<%= ride.trip_distance ?? '' %>">
+  </label>
+
+  <label>Fare amount ($)
+    <input type="number" name="fare_amount" step="0.01" min="0" required value="<%= ride.fare_amount ?? '' %>">
+  </label>
+
+  <label>Payment type
+    <select name="payment_type" required>
+      <option value="">Choose…</option>
+      <% PAYMENT_TYPES.forEach(p => { %><option <%= ride.payment_type === p ? 'selected' : '' %>><%= p %></option><% }) %>
+    </select>
+  </label>
+
+  <div class="actions">
+    <button type="submit"><%= isNew ? 'Add ride' : 'Save changes' %></button>
+    <a class="btn-link" href="/rides">Back to search</a>
+  </div>
+</form>
+
+<% if (!isNew) { %>
+<form method="post" action="/rides/<%= ride.ride_id %>/delete" class="danger-zone">
+  <button type="submit" class="danger">Delete this ride</button>
+</form>
+<% } %>
+<%- include('partials/footer') %>

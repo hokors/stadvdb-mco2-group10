@@ -1,0 +1,28 @@
+<%- include('partials/header') %>
+<h1>System status</h1>
+<p class="muted">This page is for the team and the demo, not for regular users.</p>
+
+<table>
+  <thead><tr><th>Node</th><th>Role</th><th>Address</th><th>Status</th><th class="num">Rows</th></tr></thead>
+  <tbody>
+  <% nodes.forEach(n => { %>
+    <tr>
+      <td>Node <%= n.id %><%= n.id === nodeId ? ' (this app)' : '' %></td>
+      <td><%= n.id === 1 ? 'Central (all rows)' : n.id === 2 ? 'Manhattan' : 'Other boroughs' %></td>
+      <td><%= n.host %>:<%= n.port %></td>
+      <td><span class="pill <%= n.up ? 'up' : 'down' %>"><%= n.up ? 'online' : 'offline' %></span></td>
+      <td class="num"><%= n.count === null ? '-' : n.count.toLocaleString() %></td>
+    </tr>
+  <% }) %>
+  </tbody>
+</table>
+
+<h2>Transaction isolation level</h2>
+<form class="inline" method="post" action="/status/isolation">
+  <select name="level">
+    <% levels.forEach(l => { %><option <%= l === isolation ? 'selected' : '' %>><%= l %></option><% }) %>
+  </select>
+  <button type="submit">Apply on this node</button>
+</form>
+<p class="muted">Applies to new transactions started by this node's app until it restarts. Set ISOLATION_LEVEL in .env to make it permanent.</p>
+<%- include('partials/footer') %>

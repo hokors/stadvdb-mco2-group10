@@ -1,0 +1,17 @@
+{
+  "name": "stadvdb-mco2-group10",
+  "version": "1.0.0",
+  "description": "STADVDB MCO2 Group 10 - distributed NYC taxi rides web app (3 nodes)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "ejs": "^7.0.2",
+    "express": "^4.22.3",
+    "mysql2": "^3.24.6"
+  }
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=STADVDB MCO2 web app
+After=network.target mysql.service
+
+[Service]
+WorkingDirectory=/root/mco2-app
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target

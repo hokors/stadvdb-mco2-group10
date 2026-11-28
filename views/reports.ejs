@@ -1,0 +1,29 @@
+<%- include('partials/header') %>
+<h1>Reports</h1>
+
+<% const sections = [
+     ['Rides by pickup borough', 'Borough', byBorough],
+     ['Rides by payment type', 'Payment type', byPayment],
+     ['Rides by month', 'Month', byMonth],
+   ]; %>
+
+<% sections.forEach(([title, labelName, rows]) => { %>
+  <h2><%= title %></h2>
+  <table>
+    <thead>
+      <tr><th><%= labelName %></th><th class="num">Rides</th><th class="num">Total fare ($)</th><th class="num">Avg fare ($)</th><th class="num">Avg distance (mi)</th></tr>
+    </thead>
+    <tbody>
+    <% rows.forEach(r => { %>
+      <tr>
+        <td><%= r.label %></td>
+        <td class="num"><%= r.rides.toLocaleString() %></td>
+        <td class="num"><%= r.total_fare.toFixed(2) %></td>
+        <td class="num"><%= r.avg_fare.toFixed(2) %></td>
+        <td class="num"><%= r.avg_distance.toFixed(2) %></td>
+      </tr>
+    <% }) %>
+    </tbody>
+  </table>
+<% }) %>
+<%- include('partials/footer') %>
