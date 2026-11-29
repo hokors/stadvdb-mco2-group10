@@ -7,6 +7,15 @@ const replication = require('./replication');
 const PAYMENT_TYPES = ['Credit card', 'Cash', 'No charge', 'Dispute', 'Unknown', 'Unknown / Unspecified', 'Voided trip'];
 const COLUMNS = 'ride_id, pickup_datetime, pickup_borough, pickup_zone, trip_distance, fare_amount, payment_type';
 
+// concurrency experiment switches (set in .env)
+const USE_LOCK = process.env.USE_GLOBAL_LOCK !== 'false';   // false = show the anomaly without the lock
+const withLock = (id, fn) => (USE_LOCK ? db.withGlobalLock(+id, fn) : fn());
+// Holds the transaction open so overlaps are deterministic in tests.
+const testDelay = async () => {
+  const ms = +process.env.TEST_DELAY_MS || 0;
+  if (ms) await new Promise((r) => setTimeout(r, ms));
+};
+
 // ---------------------------------------------------------------------------
 // Reads: try the primary node(s); if one is down, fall back to other node(s)
 // that together hold the same data. Returns { results, source } where
@@ -150,33 +159,39 @@ async function insertRide(data) {
 
 // Borough is the fragmentation key, so it cannot be edited (that would move the row between nodes).
 async function updateRide(id, data) {
-  const { ride: current } = await getRide(id);
-  if (!current) return null;
-  const target = writeTarget(current.pickup_borough);
-  const updated = await db.withTransaction(target, async (conn) => {
-    const [res] = await conn.query(
-      `UPDATE rides SET pickup_datetime = ?, pickup_zone = ?, trip_distance = ?, fare_amount = ?, payment_type = ?
-       WHERE ride_id = ?`,
-      [data.pickup_datetime, data.pickup_zone, data.trip_distance, data.fare_amount, data.payment_type, +id]);
-    return res.affectedRows > 0;
+  return withLock(id, async () => {
+    const { ride: current } = await getRide(id);
+    if (!current) return null;
+    const target = writeTarget(current.pickup_borough);
+    const updated = await db.withTransaction(target, async (conn) => {
+      const [res] = await conn.query(
+        `UPDATE rides SET pickup_datetime = ?, pickup_zone = ?, trip_distance = ?, fare_amount = ?, payment_type = ?
+         WHERE ride_id = ?`,
+        [data.pickup_datetime, data.pickup_zone, data.trip_distance, data.fare_amount, data.payment_type, +id]);
+      await testDelay();
+      return res.affectedRows > 0;
+    });
+    if (!updated) return null;
+    const ride = { ...current, ...data, ride_id: +id };
+    const warning = await replicate('update', ride, target);   // still inside the lock
+    return { ride, node: target, warning };
   });
-  if (!updated) return null;
-  const ride = { ...current, ...data, ride_id: +id };
-  const warning = await replicate('update', ride, target);
-  return { ride, node: target, warning };
 }
 
 async function deleteRide(id) {
-  const { ride: current } = await getRide(id);
-  if (!current) return null;
-  const target = writeTarget(current.pickup_borough);
-  const deleted = await db.withTransaction(target, async (conn) => {
-    const [res] = await conn.query('DELETE FROM rides WHERE ride_id = ?', [+id]);
-    return res.affectedRows > 0;
+  return withLock(id, async () => {
+    const { ride: current } = await getRide(id);
+    if (!current) return null;
+    const target = writeTarget(current.pickup_borough);
+    const deleted = await db.withTransaction(target, async (conn) => {
+      const [res] = await conn.query('DELETE FROM rides WHERE ride_id = ?', [+id]);
+      await testDelay();
+      return res.affectedRows > 0;
+    });
+    if (!deleted) return null;
+    const warning = await replicate('delete', current, target);
+    return { ride: current, node: target, warning };
   });
-  if (!deleted) return null;
-  const warning = await replicate('delete', current, target);
-  return { ride: current, node: target, warning };
 }
 
 module.exports = { PAYMENT_TYPES, search, getRide, listZones, reports, insertRide, updateRide, deleteRide };
