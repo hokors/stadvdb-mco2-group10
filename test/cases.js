@@ -14,6 +14,7 @@
 // Set LOCK_LABEL=off here when the app nodes run with USE_GLOBAL_LOCK=false (only labels results).
 
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const mysql = require('mysql2/promise');
 const config = require('../src/config');
@@ -91,11 +92,26 @@ async function reader(nodeId, level, rideId, t0, firstAt, secondAt) {
 }
 
 // ---------------------------------------------------------------- app (HTTP) helpers
-async function post(appNode, urlPath, form = {}) {
+// Uses node:http (not fetch) because fetch refuses "unsafe" ports such as 10080.
+// node:http never follows redirects, so we see the app's 302/404/503 directly.
+function post(appNode, urlPath, form = {}) {
   const t0 = Date.now();
-  const res = await fetch(APPS[appNode] + urlPath, { method: 'POST', body: new URLSearchParams(form), redirect: 'manual' });
-  const loc = res.headers.get('location') || '';
-  return { app: appNode, status: res.status, ms: Date.now() - t0, warn: new URL(loc, 'http://x').searchParams.get('warn') };
+  const body = new URLSearchParams(form).toString();
+  return new Promise((resolve, reject) => {
+    const req = http.request(APPS[appNode] + urlPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => {
+        const loc = res.headers.location || '';
+        resolve({ app: appNode, status: res.statusCode, ms: Date.now() - t0, warn: new URL(loc, 'http://x').searchParams.get('warn') });
+      });
+    });
+    req.setTimeout(60000, () => req.destroy(new Error('request timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 async function setIsolation(level) {
   const rs = await Promise.all([1, 2, 3].map((n) => post(n, '/status/isolation', { level })));
