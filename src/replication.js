@@ -20,7 +20,29 @@
 // ============================================================================
 
 async function afterWrite({ op, ride, sourceNode, replicaNode }) {
-  console.log(`[replication TODO] ${op} ride ${ride.ride_id}: node ${sourceNode} -> node ${replicaNode}`);
+  const db = require('./db');
+
+  const COLS = ['ride_id', 'pickup_datetime', 'pickup_borough', 'pickup_zone',
+                'trip_distance', 'fare_amount', 'payment_type'];
+
+  // Idempotent: safe to retry or replay (Member 3's recovery depends on this).
+  async function afterWrite({ op, ride, sourceNode, replicaNode }) {
+    await db.withTransaction(replicaNode, async (conn) => {
+      if (op === 'delete') {
+        await conn.query('DELETE FROM rides WHERE ride_id = ?', [ride.ride_id]);
+        return;
+      }
+      const updates = COLS.filter(c => c !== 'ride_id').map(c => `${c} = VALUES(${c})`).join(', ');
+      await conn.query(
+        `INSERT INTO rides (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')})
+        ON DUPLICATE KEY UPDATE ${updates}`,
+        COLS.map(c => ride[c])
+      );
+    });
+    console.log(`[replication] ${op} ride ${ride.ride_id}: node ${sourceNode} -> node ${replicaNode}`);
+  }
+
+  module.exports = { afterWrite };
 }
 
 module.exports = { afterWrite };

@@ -84,4 +84,36 @@ function setIsolationLevel(level) {
   isolationLevel = level;
 }
 
-module.exports = { query, withTransaction, ping, isNodeDown, getIsolationLevel, setIsolationLevel };
+// Lock manager: named locks live on Node 1, held on a dedicated connection.
+const n1 = config.nodes[1];
+const lockPool = mysql.createPool({
+  host: n1.host, port: n1.port, database: n1.database,
+  user: config.DB_USER, password: config.DB_PASS,
+  connectionLimit: 20, connectTimeout: 3000,
+}).promise();
+
+// Serializes all writers of one ride across all 3 app nodes.
+// If Node 1 (the lock manager) is unreachable, run without the lock so
+// writes on Node 2/3 stay available; replication will queue for recovery.
+async function withGlobalLock(rideId, fn, timeoutSec = 10) {
+  const name = `ride:${rideId}`;
+  let conn;
+  try {
+    conn = await lockPool.getConnection();
+    const [[r]] = await conn.query('SELECT GET_LOCK(?, ?) AS ok', [name, timeoutSec]);
+    if (r.ok !== 1) throw new Error(`Ride ${rideId} is being modified by another transaction (lock timeout)`);
+  } catch (err) {
+    if (conn) conn.release();
+    if (!isNodeDown(err)) throw err;
+    console.warn(`[lock] Node 1 unreachable, running ride ${rideId} write without global lock`);
+    return fn();
+  }
+  try {
+    return await fn();
+  } finally {
+    await conn.query('SELECT RELEASE_LOCK(?)', [name]).catch(() => {});
+    conn.release();
+  }
+}
+
+module.exports = { query, withTransaction, ping, isNodeDown, getIsolationLevel, setIsolationLevel, withGlobalLock};
