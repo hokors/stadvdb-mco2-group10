@@ -157,7 +157,7 @@ async function case2(level, row, v) {
   return {
     ok: isConsistent(snap) && w.status === 302 && !w.warn,
     detail: rs.map((r) => `N${r.node}: ${r.first}->${r.second} [${flags(r)}]`).join(' | ')
-      + ` | writer@app${v.app} ${w.status} ${w.ms}ms${w.warn ? ' WARN' : ''} | final=${fareOf(snap[1])}`,
+      + ` | writer@app${v.app} ${w.status} ${w.ms}ms${w.warn ? ' WARN[' + w.warn + ']' : ''} | final=${fareOf(snap[1])}`,
   };
 }
 
@@ -170,7 +170,7 @@ async function case3(level, row, v) {
   const okStatus = rs.every((r) => (r.status === 302 || r.status === 404) && !r.warn);
   return {
     ok: isConsistent(snap) && okStatus,
-    detail: rs.map((r, i) => `app${r.app} ${v.writers[i].op}->${r.status}/${r.ms}ms`).join(' | ')
+    detail: rs.map((r, i) => `app${r.app} ${v.writers[i].op}->${r.status}/${r.ms}ms${r.warn ? ' WARN[' + r.warn + ']' : ''}`).join(' | ')
       + ` | N1=${fareOf(snap[1])} N${OWNER}=${fareOf(snap[OWNER])}`,
   };
 }
