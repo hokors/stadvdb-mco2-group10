@@ -1,0 +1,126 @@
+<%- include('partials/header') %>
+<h1>Concurrency &amp; replication simulator</h1>
+<p class="muted">
+  Global lock: <strong><%= lock ? 'ON' : 'OFF' %></strong> ·
+  Test delay: <strong><%= delay %> ms</strong>
+</p>
+
+<form id="sim-form" class="filters">
+  <label>Case
+    <select name="case" id="sim-case">
+      <option value="1">Case 1: Concurrent reads</option>
+      <option value="2">Case 2: Read + write</option>
+      <option value="3">Case 3: Concurrent writes</option>
+    </select>
+  </label>
+
+  <label id="variant-wrap" style="display:none">Variant
+    <select name="variant" id="sim-variant"></select>
+  </label>
+
+  <label>Isolation level
+    <select name="level" id="sim-level">
+      <% levels.forEach(l => { %>
+        <option value="<%= l %>" <%= l === isolation ? 'selected' : '' %>><%= l %></option>
+      <% }) %>
+    </select>
+  </label>
+
+  <label>Borough
+    <select name="borough" id="sim-borough">
+      <option value="Manhattan">Manhattan (Node 2)</option>
+      <option value="Brooklyn">Brooklyn (Node 3)</option>
+    </select>
+  </label>
+
+  <button type="submit" id="sim-btn">Run simulation</button>
+</form>
+
+<div id="sim-err" class="flash err" style="display:none; margin-top:16px"></div>
+
+<div id="sim-out" style="display:none; margin-top:20px">
+  <div id="sim-summary" class="flash"></div>
+
+  <h2>Timeline</h2>
+  <pre id="sim-log" style="background:#fff; border:1px solid #e3e5e8; border-radius:8px; padding:14px; overflow:auto;"></pre>
+
+  <h2>Final state across nodes</h2>
+  <table>
+    <thead>
+      <tr><th>Node</th><th>Present</th><th class="num">Fare ($)</th><th>Note</th></tr>
+    </thead>
+    <tbody id="sim-final"></tbody>
+  </table>
+</div>
+
+<script>
+  const VARIANTS = {
+    1: [],
+    2: [
+      ['owner', 'Update via owner node'],
+      ['central', 'Update via central node (Node 1)'],
+      ['delete', 'Delete via owner node'],
+    ],
+    3: [
+      ['updates', '3 concurrent updates'],
+      ['delete', 'Update vs delete'],
+    ],
+  };
+
+  const caseEl = document.getElementById('sim-case');
+  const varWrap = document.getElementById('variant-wrap');
+  const varEl = document.getElementById('sim-variant');
+
+  function syncVariants() {
+    const opts = VARIANTS[caseEl.value] || [];
+    varEl.innerHTML = opts.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+    varWrap.style.display = opts.length ? '' : 'none';
+  }
+  caseEl.addEventListener('change', syncVariants);
+  syncVariants();
+
+  document.getElementById('sim-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('sim-btn');
+    const errEl = document.getElementById('sim-err');
+    const outEl = document.getElementById('sim-out');
+    errEl.style.display = 'none';
+    outEl.style.display = 'none';
+    btn.disabled = true;
+    btn.textContent = 'Running…';
+
+    try {
+      const qs = new URLSearchParams({
+        case: caseEl.value,
+        variant: varEl.value,
+        level: document.getElementById('sim-level').value,
+        borough: document.getElementById('sim-borough').value,
+      });
+      const res = await fetch('/simulate/run?' + qs, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Simulation failed');
+
+      const sumEl = document.getElementById('sim-summary');
+      sumEl.className = 'flash ' + (data.consistent ? 'ok' : 'err');
+      sumEl.textContent = `Ride ${data.ride} (owner Node ${data.owner}) — ${data.consistent ? 'CONSISTENT' : 'INCONSISTENT'}`;
+
+      document.getElementById('sim-log').textContent = data.log.join('\n');
+      document.getElementById('sim-final').innerHTML = data.final.map((n) => `
+        <tr>
+          <td>Node ${n.node}</td>
+          <td><span class="pill ${n.present ? 'up' : 'down'}">${n.present ? 'present' : 'absent'}</span></td>
+          <td class="num">${n.fare === null ? '-' : (typeof n.fare === 'number' ? n.fare.toFixed(2) : n.fare)}</td>
+          <td>${n.note}</td>
+        </tr>
+      `).join('');
+      outEl.style.display = '';
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = '';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Run simulation';
+    }
+  });
+</script>
+<%- include('partials/footer') %>
