@@ -172,7 +172,7 @@ async function updateRide(id, data) {
       return res.affectedRows > 0;
     });
     if (!updated) return null;
-    const ride = { ...current, ...data, ride_id: +id };
+    const ride = { ...current, ...data, pickup_borough: current.pickup_borough, ride_id: +id };
     const warning = await replicate('update', ride, target);   // still inside the lock
     return { ride, node: target, warning };
   });
