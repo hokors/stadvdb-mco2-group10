@@ -10,9 +10,11 @@
 //  3. Writes = POST /rides/<id> with form fields (fare). Open the edit page in
 //     the browser, press F12 > Network, save once, and copy the real method,
 //     URL and field names into WRITE below.
+
+require('dotenv').config();
+
 const http = require('node:http');
 const mysql = require('mysql2/promise');
-const config = require('../src/config');
 
 const HOST = '103.231.240.136';
 const APP = [10079, 10080, 10081];            // app ports, Node 1..3
@@ -34,10 +36,16 @@ const WRITE = (id, n) => ({
   }).toString(),
 });
 
+
 function nodeConf(i) {
-  const n = config.nodes[i];
-  return { host: HOST, port: [61078, 61079, 61080][i], user: config.DB_USER,
-           password: config.DB_PASS, database: n.database || n.db || 'mco2' };
+  const n = i + 1;
+  return {
+    host: process.env[`NODE${n}_HOST`],
+    port: +process.env[`NODE${n}_PORT`],
+    user: process.env.DB_USER,
+    password: process.env.DB_PASS,
+    database: process.env[`NODE${n}_DB`] || 'mco2',
+  };
 }
 
 async function setLevel(level) {
