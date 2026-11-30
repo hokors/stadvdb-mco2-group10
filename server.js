@@ -11,7 +11,6 @@ app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(require('./src/simulate'));
 
 // Values every page can use.
 app.use((req, res, next) => {
@@ -116,6 +115,8 @@ app.post('/status/isolation', (req, res) => {
   db.setIsolationLevel(req.body.level);
   res.redirect('/status?msg=' + encodeURIComponent(`Isolation level set to ${req.body.level} on this node.`));
 });
+
+app.use(require('./src/simulate'));
 
 // ---------------- Errors ----------------
 app.use((err, req, res, next) => {
