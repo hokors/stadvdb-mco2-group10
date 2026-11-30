@@ -130,6 +130,7 @@ async function replicate(op, ride, sourceNode) {
     await replication.afterWrite({ op, ride, sourceNode, replicaNode: replicaOf(sourceNode, ride.pickup_borough) });
     return null;
   } catch (err) {
+    console.error(`[replication] FAILED ${op} ride ${ride.ride_id} from node ${sourceNode}:`, err.message);
     return `Saved on Node ${sourceNode}, but replication failed: ${err.message}`;
   }
 }
