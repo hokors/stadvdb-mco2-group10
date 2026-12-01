@@ -50,6 +50,7 @@ function parseRideForm(body, requireBorough) {
 const qs = (obj) => new URLSearchParams(Object.entries(obj).filter(([, v]) => v)).toString();
 
 // ---------------- Pages ----------------
+app.use(require('./src/simulate'));
 app.get('/', (req, res) => res.redirect('/rides'));
 
 app.get('/rides', wrap(async (req, res) => {
