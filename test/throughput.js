@@ -1,133 +1,208 @@
-// test/throughput.js - throughput test per isolation level.
-// Run from repo root on your laptop with TEST_DELAY_MS=0 on all 3 VMs:
-//   node test/throughput.js            (all 4 levels, 3 runs each, 100 requests)
-//   node test/throughput.js 50 "READ COMMITTED"   (requests, one level)
+// test/throughput.js - throughput + anomaly comparison across isolation levels
 //
-// ASSUMPTIONS - check these against test/cases.js before running:
-//  1. mysql2 is installed and src/config exports { DB_USER, DB_PASS, nodes }
-//     where nodes[i] = { host, port, database } (adjust NODE_CONF below if not).
-//  2. Reads  = GET  /rides/<id> on the app.
-//  3. Writes = POST /rides/<id> with form fields (fare). Open the edit page in
-//     the browser, press F12 > Network, save once, and copy the real method,
-//     URL and field names into WRITE below.
+// For each isolation level it runs a mixed load for DURATION_S seconds:
+//   * WRITERS workers update random "hot" rides through the real web apps (random app node),
+//     so every write goes through the global lock, the local transaction and replication.
+//   * READERS workers run short two-read transactions directly on the databases at the level
+//     under test (the apps' own reads don't use the level, so this is where it shows up).
+// Afterwards it checks that Node 1 and each ride's owner fragment still agree.
+//
+// Run from the repo root, with TEST_DELAY_MS=0 and USE_GLOBAL_LOCK=true on all 3 VMs:
+//   node test/throughput.js
+//   $env:DURATION_S=20; $env:WRITERS=16; $env:READERS=16; node test/throughput.js
+//   node test/throughput.js "READ COMMITTED"        (one level only)
 
-require('dotenv').config();
-
-const http = require('node:http');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
 const mysql = require('mysql2/promise');
+const config = require('../src/config');
 
-const HOST = '103.231.240.136';
-const APP = [10079, 10080, 10081];            // app ports, Node 1..3
+const APPS = {
+  1: process.env.APP1_URL || 'http://103.231.240.136:10079',
+  2: process.env.APP2_URL || 'http://103.231.240.136:10080',
+  3: process.env.APP3_URL || 'http://103.231.240.136:10081',
+};
 const LEVELS = ['READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE'];
-const TOTAL = +process.argv[2] || 100;         // requests per run
-const ONLY = process.argv[3];
-const RUNS = 3;
-const WRITE_RATIO = 0.3;                       // 30% writes, 70% reads
-const TEST_RIDES = [];                         // fill with 5-10 ride IDs that exist on Node 1 (and their borough), or leave empty to auto-pick
-const WRITE = (id, n) => ({
-  method: 'POST',
-  path: `/rides/${id}`,
-  body: new URLSearchParams({
-    pickup_datetime: '2025-12-31T23:37:04',
-    pickup_zone: 'East Village',
-    trip_distance: '0.92',
-    fare_amount: (5 + (n % 50)).toFixed(2),
-    payment_type: 'Credit card',
-  }).toString(),
-});
+const DURATION_MS = (+process.env.DURATION_S || 15) * 1000;
+const WRITERS = +process.env.WRITERS || 12;
+const READERS = +process.env.READERS || 12;
+const HOT = +process.env.HOT || 20;                 // number of hot rides (half Manhattan, half other)
+const LOCK_LABEL = process.env.LOCK_LABEL || 'on';  // only labels results
+const COLS = 'ride_id, pickup_datetime, pickup_borough, pickup_zone, trip_distance, fare_amount, payment_type';
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const owner = (borough) => (borough === 'Manhattan' ? 2 : 3);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const agent = new http.Agent({ keepAlive: true, maxSockets: 200 });
 
-function nodeConf(i) {
-  const n = i + 1;
-  return {
-    host: process.env[`NODE${n}_HOST`],
-    port: +process.env[`NODE${n}_PORT`],
-    user: process.env.DB_USER,
-    password: process.env.DB_PASS,
-    database: process.env[`NODE${n}_DB`] || 'mco2',
-  };
-}
-
-async function setLevel(level) {
-  for (let i = 0; i < 3; i++) {
-    const c = await mysql.createConnection(nodeConf(i));
-    await c.query(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${level}`);
-    await c.end();
-  }
-}
-
-async function pickRides() {
-  if (TEST_RIDES.length) return TEST_RIDES;
-  const c = await mysql.createConnection(nodeConf(0));
-  const [rows] = await c.query('SELECT ride_id FROM rides ORDER BY ride_id LIMIT 10');
-  await c.end();
-  return rows.map(r => r.ride_id);
-}
-
-function request(port, { method = 'GET', path, body }) {
-  return new Promise(resolve => {
-    const t0 = process.hrtime.bigint();
-    const req = http.request({ host: HOST, port, path, method, timeout: 30000,
-      headers: body ? { 'Content-Type': 'application/x-www-form-urlencoded',
-                        'Content-Length': Buffer.byteLength(body) } : {} }, res => {
-      let data = '';
-      res.on('data', d => (data += d));
-      res.on('end', () => {
-        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-        const loc = res.headers.location || '';
-        const warn = /replication|failed/i.test(loc) || /replication failed/i.test(data);
-        resolve({ ms, ok: res.statusCode < 400 && !warn });
-      });
-    });
-    req.on('timeout', () => { req.destroy(); });
-    req.on('error', () => resolve({ ms: 0, ok: false }));
-    if (body) req.write(body);
-    req.end();
+const pools = {};
+for (const id of [1, 2, 3]) {
+  const n = config.nodes[id];
+  pools[id] = mysql.createPool({
+    host: n.host, port: n.port, database: n.database, user: config.DB_USER, password: config.DB_PASS,
+    connectionLimit: READERS + 10, dateStrings: true, connectTimeout: 5000,
   });
 }
 
-async function run(level, rides) {
-  const jobs = [];
-  for (let i = 0; i < TOTAL; i++) {
-    const id = rides[i % rides.length];
-    const port = APP[i % 3];
-    const isWrite = Math.random() < WRITE_RATIO;
-    // all node ports serve every ride (central holds all); writes go to Node 1 for simplicity
-    jobs.push(isWrite
-      ? () => request(APP[0], WRITE(id, i))
-      : () => request(port, { path: `/rides/${id}` }));
-  }
+// ------------------------------------------------------------ HTTP (node:http, so port 10080 works)
+function post(appNode, urlPath, form = {}) {
   const t0 = Date.now();
-  const res = await Promise.all(jobs.map(j => j()));   // all fired concurrently
+  const body = new URLSearchParams(form).toString();
+  return new Promise((resolve) => {
+    const req = http.request(APPS[appNode] + urlPath, {
+      method: 'POST', agent,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => {
+        const loc = res.headers.location || '';
+        resolve({ status: res.statusCode, ms: Date.now() - t0, warn: new URL(loc, 'http://x').searchParams.get('warn') });
+      });
+    });
+    req.setTimeout(30000, () => req.destroy(new Error('timeout')));
+    req.on('error', (e) => resolve({ status: 0, ms: Date.now() - t0, error: e.code || e.message }));
+    req.end(body);
+  });
+}
+async function setIsolation(level) {
+  const rs = await Promise.all([1, 2, 3].map((n) => post(n, '/status/isolation', { level })));
+  if (rs.some((r) => r.status !== 302)) throw new Error('Could not set isolation on all app nodes: ' + JSON.stringify(rs));
+}
+const updateRide = (app, row, fare) => post(app, `/rides/${row.ride_id}`, {
+  pickup_datetime: row.pickup_datetime, pickup_zone: row.pickup_zone, trip_distance: row.trip_distance,
+  fare_amount: fare, payment_type: row.payment_type,
+});
+
+// ------------------------------------------------------------ data helpers
+async function pickRows() {
+  const half = Math.max(1, Math.floor(HOT / 2));
+  const [m] = await pools[1].query(`SELECT ${COLS} FROM rides WHERE pickup_borough = 'Manhattan' ORDER BY ride_id LIMIT ?`, [half]);
+  const [o] = await pools[1].query(`SELECT ${COLS} FROM rides WHERE pickup_borough <> 'Manhattan' ORDER BY ride_id LIMIT ?`, [half]);
+  const rows = [...m, ...o];
+  if (rows.length < 2) throw new Error('Not enough rides found on Node 1');
+  return rows;
+}
+async function restore(rows) {
+  const cols = COLS.split(', ');
+  const sql = `INSERT INTO rides (${COLS}) VALUES (${cols.map(() => '?').join(', ')})
+               ON DUPLICATE KEY UPDATE ${cols.slice(1).map((c) => `${c} = VALUES(${c})`).join(', ')}`;
+  for (const row of rows) {
+    const own = owner(row.pickup_borough);
+    const other = own === 2 ? 3 : 2;
+    for (const n of [1, own]) await pools[n].query(sql, cols.map((c) => row[c]));
+    await pools[other].query('DELETE FROM rides WHERE ride_id = ?', [row.ride_id]);
+  }
+}
+async function countMismatches(rows) {
+  let bad = 0;
+  for (const row of rows) {
+    const own = owner(row.pickup_borough);
+    const other = own === 2 ? 3 : 2;
+    const get = async (n) => { const [r] = await pools[n].query(`SELECT ${COLS} FROM rides WHERE ride_id = ?`, [row.ride_id]); return r[0] ? JSON.stringify(r[0]) : null; };
+    const [a, b, c] = await Promise.all([get(1), get(own), get(other)]);
+    if (a !== b || c !== null) bad++;
+  }
+  return bad;
+}
+
+// ------------------------------------------------------------ workers
+async function writerLoop(ctx) {
+  while (Date.now() < ctx.end) {
+    const row = pick(ctx.rows);
+    const fare = (Math.random() * 90 + 5).toFixed(2);
+    const r = await updateRide(1 + Math.floor(Math.random() * 3), row, fare);
+    const ok = r.status === 302 && !r.warn;
+    ctx.w.push({ ms: r.ms, ok });
+    if (!ok) { const k = r.error || (r.warn ? 'replication warning' : `HTTP ${r.status}`); ctx.werr[k] = (ctx.werr[k] || 0) + 1; }
+  }
+}
+async function readerLoop(ctx, level) {
+  while (Date.now() < ctx.end) {
+    const row = pick(ctx.rows);
+    const node = Math.random() < 0.5 ? 1 : owner(row.pickup_borough);
+    const t0 = Date.now();
+    let conn;
+    try {
+      conn = await pools[node].getConnection();
+      await conn.query(`SET TRANSACTION ISOLATION LEVEL ${level}`);
+      await conn.beginTransaction();
+      const [a] = await conn.query('SELECT fare_amount FROM rides WHERE ride_id = ?', [row.ride_id]);
+      await sleep(20); // window for a concurrent commit between the two reads
+      const [b] = await conn.query('SELECT fare_amount FROM rides WHERE ride_id = ?', [row.ride_id]);
+      await conn.commit();
+      ctx.r.push({ ms: Date.now() - t0, nonrep: JSON.stringify(a) !== JSON.stringify(b) });
+    } catch (e) {
+      if (conn) { try { await conn.rollback(); } catch (_) { /* gone */ } }
+      const k = e.code || e.message;
+      ctx.rerr[k] = (ctx.rerr[k] || 0) + 1;
+    } finally {
+      if (conn) conn.release();
+    }
+  }
+}
+
+// ------------------------------------------------------------ stats
+const pct = (arr, p) => { if (!arr.length) return 0; const s = [...arr].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(p * s.length))]; };
+const mean = (arr) => (arr.length ? arr.reduce((x, y) => x + y, 0) / arr.length : 0);
+const f1 = (x) => Math.round(x * 10) / 10;
+
+async function runLevel(level, rows) {
+  await restore(rows);
+  await setIsolation(level);
+  const ctx = { rows, end: Date.now() + DURATION_MS, w: [], r: [], werr: {}, rerr: {} };
+  const t0 = Date.now();
+  await Promise.all([
+    ...Array.from({ length: WRITERS }, () => writerLoop(ctx)),
+    ...Array.from({ length: READERS }, () => readerLoop(ctx, level)),
+  ]);
   const secs = (Date.now() - t0) / 1000;
-  const lat = res.filter(r => r.ms).map(r => r.ms);
-  const failures = res.filter(r => !r.ok).length;
+  await sleep(1500); // let in-flight replication finish
+  const mismatches = await countMismatches(rows);
+  const okW = ctx.w.filter((x) => x.ok);
+  const wl = okW.map((x) => x.ms);
+  const rl = ctx.r.map((x) => x.ms);
   return {
-    level, requests: TOTAL, seconds: +secs.toFixed(2),
-    rps: +(TOTAL / secs).toFixed(2),
-    avg_ms: +(lat.reduce((a, b) => a + b, 0) / (lat.length || 1)).toFixed(1),
-    failures,
+    isolation: level, lock: LOCK_LABEL, seconds: f1(secs), writers: WRITERS, readers: READERS,
+    writes_ok: okW.length, writes_failed: ctx.w.length - okW.length, writes_per_s: f1(okW.length / secs),
+    write_mean_ms: Math.round(mean(wl)), write_p95_ms: pct(wl, 0.95),
+    reads_ok: ctx.r.length, reads_failed: Object.values(ctx.rerr).reduce((x, y) => x + y, 0), reads_per_s: f1(ctx.r.length / secs),
+    read_mean_ms: Math.round(mean(rl)), read_p95_ms: pct(rl, 0.95),
+    non_repeatable_reads: ctx.r.filter((x) => x.nonrep).length,
+    inconsistent_rides: mismatches,
+    write_errors: ctx.werr, read_errors: ctx.rerr,
   };
 }
 
 (async () => {
-  const rides = await pickRides();
-  const levels = ONLY ? [ONLY] : LEVELS;
-  const out = [];
+  const levels = process.argv[2] ? [process.argv[2].toUpperCase()] : LEVELS;
+  const rows = await pickRows();
+  console.log(`${rows.length} hot rides, ${WRITERS} writers + ${READERS} readers, ${DURATION_MS / 1000}s per level, lock ${LOCK_LABEL}`);
+
+  // Probe: the test delay must be off, or every write takes 3 s and the numbers mean nothing.
+  const probe = await updateRide(1, rows[0], rows[0].fare_amount);
+  if (probe.status !== 302) throw new Error(`Probe write failed (status ${probe.status} ${probe.error || ''})`);
+  if (probe.ms > 1500) throw new Error(`A single write took ${probe.ms} ms. Set TEST_DELAY_MS=0 on all 3 VMs and restart them first.`);
+
+  const out = path.join(__dirname, 'throughput.jsonl');
+  const results = [];
   for (const level of levels) {
-    await setLevel(level);
-    for (let r = 1; r <= RUNS; r++) {
-      const row = { ...(await run(level, rides)), run: r };
-      out.push(row);
-      console.log(JSON.stringify(row));
-      require('node:fs').appendFileSync('test/throughput.jsonl', JSON.stringify(row) + '\n');
+    console.log(`Running ${level} ...`);
+    const r = await runLevel(level, rows);
+    results.push(r);
+    fs.appendFileSync(out, JSON.stringify(r) + '\n');
+    console.log(`  ${r.writes_per_s} writes/s, ${r.reads_per_s} read tx/s, ${r.non_repeatable_reads} non-repeatable, ${r.inconsistent_rides} inconsistent rides`);
+  }
+  await restore(rows);
+  console.table(results.map((r) => ({
+    isolation: r.isolation, 'writes/s': r.writes_per_s, 'w p95 ms': r.write_p95_ms, 'reads/s': r.reads_per_s, 'r p95 ms': r.read_p95_ms,
+    'non-rep': r.non_repeatable_reads, 'w fail': r.writes_failed, 'r fail': r.reads_failed, inconsistent: r.inconsistent_rides,
+  })));
+  for (const r of results) {
+    if (Object.keys(r.write_errors).length || Object.keys(r.read_errors).length) {
+      console.log(r.isolation, 'errors:', JSON.stringify({ writes: r.write_errors, reads: r.read_errors }));
     }
   }
-  await setLevel('REPEATABLE READ');   // restore MySQL default
-  console.log('\nlevel | avg rps | avg ms | failures');
-  for (const level of levels) {
-    const rs = out.filter(o => o.level === level);
-    const m = k => (rs.reduce((a, b) => a + b[k], 0) / rs.length).toFixed(1);
-    console.log(`${level} | ${m('rps')} | ${m('avg_ms')} | ${rs.reduce((a, b) => a + b.failures, 0)}`);
-  }
-})();
+  console.log('Raw results appended to', out);
+  await Promise.all(Object.values(pools).map((p) => p.end()));
+})().catch((e) => { console.error(e); process.exit(1); });
