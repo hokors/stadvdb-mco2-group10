@@ -3,15 +3,37 @@
 <p class="muted">This page is for the team and the demo, not for regular users.</p>
 
 <table>
-  <thead><tr><th>Node</th><th>Role</th><th>Address</th><th>Status</th><th class="num">Rows</th></tr></thead>
+  <thead>
+    <tr>
+      <th>Node</th>
+      <th>Role</th>
+      <th>Address</th>
+      <th>Status</th>
+      <th class="num">Rows</th>
+      <th>Failure Simulation</th>
+    </tr>
+  </thead>
   <tbody>
   <% nodes.forEach(n => { %>
     <tr>
       <td>Node <%= n.id %><%= n.id === nodeId ? ' (this app)' : '' %></td>
       <td><%= n.id === 1 ? 'Central (all rows)' : n.id === 2 ? 'Manhattan' : 'Other boroughs' %></td>
       <td><%= n.host %>:<%= n.port %></td>
-      <td><span class="pill <%= n.up ? 'up' : 'down' %>"><%= n.up ? 'online' : 'offline' %></span></td>
+      <td>
+        <span class="pill <%= n.up ? 'up' : 'down' %>">
+          <%= n.up ? 'online' : (n.simDown ? 'offline (simulated)' : 'offline') %>
+        </span>
+      </td>
       <td class="num"><%= n.count === null ? '-' : n.count.toLocaleString() %></td>
+      <td>
+        <form class="inline" method="post" action="/status/node-state">
+          <input type="hidden" name="node" value="<%= n.id %>">
+          <input type="hidden" name="down" value="<%= n.simDown ? '0' : '1' %>">
+          <button type="submit" class="sm <%= n.simDown ? '' : 'danger' %>">
+            <%= n.simDown ? 'Bring Online' : 'Simulate Offline' %>
+          </button>
+        </form>
+      </td>
     </tr>
   <% }) %>
   </tbody>
@@ -25,4 +47,58 @@
   <button type="submit">Apply on this node</button>
 </form>
 <p class="muted">Applies to new transactions started by this node's app until it restarts. Set ISOLATION_LEVEL in .env to make it permanent.</p>
+
+<h2>Global failure &amp; recovery log</h2>
+<div class="actions" style="margin-bottom: 12px;">
+  <span>
+    Pending replication writes:
+    <strong><%= recovery.totalPending %></strong>
+    <% if (recovery.pendingByPair.length) { %>
+      (<%= recovery.pendingByPair.map(p => `Node ${p.sourceNode} → Node ${p.targetNode}: ${p.count}`).join(', ') %>)
+    <% } %>
+  </span>
+  <form class="inline" method="post" action="/status/recover">
+    <button type="submit" class="sm">Run recovery pass now</button>
+  </form>
+</div>
+<p class="muted" style="margin-top: 0;">
+  When a replica node is unreachable, missed inserts, updates, and deletes are logged durably in <code>replication_log</code> and replayed automatically every 3 seconds once the node is back online.
+</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Log ID</th>
+      <th>Route</th>
+      <th>Operation</th>
+      <th class="num">Ride ID</th>
+      <th>Status</th>
+      <th class="num">Attempts</th>
+      <th>Logged At</th>
+      <th>Applied At</th>
+    </tr>
+  </thead>
+  <tbody>
+  <% if (!recovery.logs.length) { %>
+    <tr><td colspan="8" class="muted">No queued or replayed recovery entries recorded yet.</td></tr>
+  <% } %>
+  <% recovery.logs.forEach(l => { %>
+    <tr>
+      <td>#<%= l.log_id %></td>
+      <td>Node <%= l.source_node %> &rarr; Node <%= l.target_node %></td>
+      <td><code><%= l.op %></code></td>
+      <td class="num"><%= l.ride_id %></td>
+      <td>
+        <span class="pill <%= l.status === 'APPLIED' ? 'up' : (l.status === 'PENDING' ? 'warn' : 'down') %>">
+          <%= l.status %>
+        </span>
+      </td>
+      <td class="num"><%= l.attempts %></td>
+      <td><%= l.created_at %></td>
+      <td><%= l.applied_at || (l.last_error ? `waiting (${l.last_error})` : '-') %></td>
+    </tr>
+  <% }) %>
+  </tbody>
+</table>
+
 <%- include('partials/footer') %>
