@@ -20,8 +20,9 @@ echo "== Writing .env for Node $NODE_ID"
 if [ ! -f .env ]; then cp .env.example .env; fi
 sed -i "s/^NODE_ID=.*/NODE_ID=$NODE_ID/" .env
 
-echo "== DB setup (auto-increment IDs + indexes; errors about existing indexes are OK)"
+echo "== DB setup (auto-increment IDs + indexes + recovery log; errors about existing indexes are OK)"
 mysql --force mco2 < sql/01_setup_ids.sql || true
+mysql --force mco2 < sql/02_setup_recovery.sql || true
 
 echo "== Installing service"
 sed "s#/root/mco2-app#$APP_DIR#" deploy/mco2-app.service > /etc/systemd/system/mco2-app.service

@@ -53,6 +53,56 @@
   </table>
 </div>
 
+<hr style="margin: 36px 0; border: 0; border-top: 1px solid #e3e5e8;">
+
+<h1>Global failure &amp; recovery simulator</h1>
+<p class="muted">
+  Simulates node failure while concurrent <code>insert</code>, <code>update</code>, <code>delete</code>, and <code>read</code> operations execute, verifies durable queueing in <code>replication_log</code>, and validates replay consistency after recovery.
+</p>
+
+<form id="rec-form" class="filters">
+  <label>Failure &amp; Recovery Cases
+    <select name="scenario" id="rec-scenario">
+      <option value="central">Cases #1 &amp; #2: Central Node (Node 1) fails &amp; recovers</option>
+      <option value="fragment">Cases #3 &amp; #4: Fragment Node (Node 2 / Node 3) fails &amp; recovers</option>
+    </select>
+  </label>
+
+  <label>Borough / Fragment
+    <select name="borough" id="rec-borough">
+      <option value="Manhattan">Manhattan (Node 2)</option>
+      <option value="Brooklyn">Brooklyn (Node 3)</option>
+    </select>
+  </label>
+
+  <button type="submit" id="rec-btn">Run recovery simulation</button>
+</form>
+
+<div id="rec-err" class="flash err" style="display:none; margin-top:16px"></div>
+
+<div id="rec-out" style="display:none; margin-top:20px">
+  <div id="rec-summary" class="flash"></div>
+
+  <h2>Recovery timeline</h2>
+  <pre id="rec-log" style="background:#fff; border:1px solid #e3e5e8; border-radius:8px; padding:14px; overflow:auto;"></pre>
+
+  <h2>Replication log entries</h2>
+  <table>
+    <thead>
+      <tr><th>Log ID</th><th>Route</th><th>Operation</th><th class="num">Ride ID</th><th>Status</th><th>Logged At</th><th>Applied At</th></tr>
+    </thead>
+    <tbody id="rec-logs-body"></tbody>
+  </table>
+
+  <h2>Post-recovery state across all 3 nodes</h2>
+  <table>
+    <thead>
+      <tr><th>Operation / Ride</th><th class="num">Node 1 (Central)</th><th class="num">Node 2 (Manhattan)</th><th class="num">Node 3 (Other)</th><th>Check</th></tr>
+    </thead>
+    <tbody id="rec-final"></tbody>
+  </table>
+</div>
+
 <script>
   const VARIANTS = {
     1: [],
@@ -120,6 +170,63 @@
     } finally {
       btn.disabled = false;
       btn.textContent = 'Run simulation';
+    }
+  });
+
+  const fmtCell = (v) => (v === null ? 'absent' : (typeof v === 'number' ? '$' + v.toFixed(2) : v));
+
+  document.getElementById('rec-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('rec-btn');
+    const errEl = document.getElementById('rec-err');
+    const outEl = document.getElementById('rec-out');
+    errEl.style.display = 'none';
+    outEl.style.display = 'none';
+    btn.disabled = true;
+    btn.textContent = 'Running…';
+
+    try {
+      const qs = new URLSearchParams({
+        scenario: document.getElementById('rec-scenario').value,
+        borough: document.getElementById('rec-borough').value,
+      });
+      const res = await fetch('/simulate/recovery?' + qs, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Recovery simulation failed');
+
+      const sumEl = document.getElementById('rec-summary');
+      sumEl.className = 'flash ' + (data.consistent ? 'ok' : 'err');
+      sumEl.textContent = `Node ${data.failedNode} failure & recovery (${data.borough}, owner Node ${data.owner}) — ${data.consistent ? 'RECOVERED & CONSISTENT' : 'INCONSISTENT'}`;
+
+      document.getElementById('rec-log').textContent = data.log.join('\n');
+      document.getElementById('rec-logs-body').innerHTML = data.logs.map((l) => `
+        <tr>
+          <td>#${l.logId}</td>
+          <td>${l.route}</td>
+          <td><code>${l.op}</code></td>
+          <td class="num">${l.rideId}</td>
+          <td><span class="pill ${l.status === 'APPLIED' ? 'up' : 'warn'}">${l.status}</span></td>
+          <td>${l.createdAt}</td>
+          <td>${l.appliedAt}</td>
+        </tr>
+      `).join('');
+
+      document.getElementById('rec-final').innerHTML = data.checks.map((c) => `
+        <tr>
+          <td>${c.label}</td>
+          <td class="num">${fmtCell(c.n1)}</td>
+          <td class="num">${fmtCell(c.n2)}</td>
+          <td class="num">${fmtCell(c.n3)}</td>
+          <td><span class="pill ${c.ok ? 'up' : 'down'}">${c.ok ? 'CONSISTENT' : 'MISMATCH'}</span></td>
+        </tr>
+      `).join('');
+      outEl.style.display = '';
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = '';
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Run recovery simulation';
     }
   });
 </script>

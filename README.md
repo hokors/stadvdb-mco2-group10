@@ -18,8 +18,9 @@ One Node.js + Express app. The **same code runs on all 3 nodes**; only `.env` ch
 - **Transparency:** pages never pick a node. `src/router.js` and `src/rides.js` decide:
   - Search with a borough → that borough's fragment node (fallback: Node 1)
   - Search without a borough, ride lookups, reports → Node 1 (fallback: Node 2 + Node 3 combined)
-- **Writes:** run on the node the user is connected to if it holds that row, otherwise on Node 1, inside a transaction at the chosen isolation level.
-- **New IDs:** start at 50,000,000; each app-node → target-node path gets its own offset (step 5), so IDs never collide.
+- **Writes:** run on the node the user is connected to if it holds that row, otherwise on Node 1 (falling back to the row's other copy if the primary target is down), inside a transaction at the chosen isolation level.
+- **New IDs:** start at 50,000,000; each app-node → target-node path gets its own offset (step 10), so IDs never collide.
+- **Recovery:** when a replica node is down, `src/replication.js` logs the missed write in `replication_log` (`PENDING`) and replays it automatically (`APPLIED`) when the node comes back online.
 - The small grey footer shows which node answered. It's there for the demo; remove it if you want full transparency.
 
 ## What Members 2 and 3 add

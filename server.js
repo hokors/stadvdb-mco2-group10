@@ -1,9 +1,11 @@
 // STADVDB MCO2 Group 10 - web app entry point (same code runs on all 3 nodes).
 const express = require('express');
 const path = require('path');
+const http = require('node:http');
 const config = require('./src/config');
 const db = require('./src/db');
 const rides = require('./src/rides');
+const replication = require('./src/replication');
 const { BOROUGHS } = require('./src/router');
 
 const app = express();
@@ -101,15 +103,41 @@ app.get('/reports', wrap(async (req, res) => {
   res.render('reports', await rides.reports());
 }));
 
+// Helper to broadcast simulated node state across all 3 app servers when toggled in UI.
+function postPeer(appNode, urlPath, form) {
+  const peerUrl = process.env[`APP${appNode}_URL`] || `http://${config.nodes[appNode].host}:${process.env.SIM_APP_PORT || 80}`;
+  const body = new URLSearchParams(form).toString();
+  return new Promise((resolve) => {
+    const req = http.request(peerUrl + urlPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) },
+    }, (res) => { res.resume(); res.on('end', () => resolve(true)); });
+    req.setTimeout(2000, () => req.destroy());
+    req.on('error', () => resolve(false));
+    req.end(body);
+  });
+}
+
 app.get('/status', wrap(async (req, res) => {
   const nodes = [];
   for (const id of [1, 2, 3]) {
+    const simDown = db.isNodeSimulatedDown(id);
     const up = await db.ping(id);
     let count = null;
-    if (up) [{ n: count }] = await db.query(id, 'SELECT COUNT(*) AS n FROM rides');
-    nodes.push({ id, ...config.nodes[id], up, count });
+    if (up) {
+      try {
+        [{ n: count }] = await db.query(id, 'SELECT COUNT(*) AS n FROM rides');
+      } catch (_) { count = null; }
+    }
+    nodes.push({ id, ...config.nodes[id], up, simDown, count });
   }
-  res.render('status', { nodes, levels: config.ISOLATION_LEVELS });
+  const recovery = await replication.getRecoveryStatus(25);
+  res.render('status', { nodes, levels: config.ISOLATION_LEVELS, recovery });
+}));
+
+app.get('/status/recovery.json', wrap(async (req, res) => {
+  const recovery = await replication.getRecoveryStatus(50);
+  res.json({ nodeId: config.NODE_ID, simulatedDown: db.getSimulatedDownNodes(), ...recovery });
 }));
 
 app.post('/status/isolation', (req, res) => {
@@ -117,7 +145,32 @@ app.post('/status/isolation', (req, res) => {
   res.redirect('/status?msg=' + encodeURIComponent(`Isolation level set to ${req.body.level} on this node.`));
 });
 
-app.use(require('./src/simulate'));
+app.post('/status/node-state', wrap(async (req, res) => {
+  const targetId = +req.body.node;
+  const down = req.body.down === 'true' || req.body.down === '1';
+  db.setNodeSimulatedDown(targetId, down);
+  if (req.body.localOnly !== '1') {
+    await Promise.all([1, 2, 3].filter((n) => n !== config.NODE_ID).map((n) =>
+      postPeer(n, '/status/node-state', { node: targetId, down: down ? '1' : '0', localOnly: '1' })
+    ));
+  }
+  if (req.query.json === '1') {
+    return res.json({ ok: true, node: targetId, simulatedDown: down });
+  }
+  const label = down
+    ? `Node ${targetId} is now simulated OFFLINE across the cluster.`
+    : `Node ${targetId} is back ONLINE (background recovery will replay any queued writes within ~3s).`;
+  res.redirect('/status?msg=' + encodeURIComponent(label));
+}));
+
+app.post('/status/recover', wrap(async (req, res) => {
+  const { replayed } = await replication.runRecoveryPass({ allNodes: true });
+  if (req.query.json === '1') {
+    const recovery = await replication.getRecoveryStatus(50);
+    return res.json({ ok: true, replayed, ...recovery });
+  }
+  res.redirect('/status?msg=' + encodeURIComponent(`Recovery pass completed (${replayed} pending write(s) replayed).`));
+}));
 
 // ---------------- Errors ----------------
 app.use((err, req, res, next) => {
@@ -128,6 +181,12 @@ app.use((err, req, res, next) => {
   res.status(503).render('error', { message });
 });
 
-app.listen(config.PORT, () => {
-  console.log(`MCO2 app (Node ${config.NODE_ID}) listening on port ${config.PORT}, isolation ${db.getIsolationLevel()}`);
-});
+// Require main check so server.js can also be syntax/unit-imported if needed.
+if (require.main === module) {
+  replication.startRecoveryWorker();
+  app.listen(config.PORT, () => {
+    console.log(`MCO2 app (Node ${config.NODE_ID}) listening on port ${config.PORT}, isolation ${db.getIsolationLevel()}`);
+  });
+}
+
+module.exports = app;

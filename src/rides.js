@@ -131,9 +131,24 @@ async function reports() {
 }
 
 // ---------------------------------------------------------------------------
-// Writes: run on the target node in a transaction, then hand off to the
-// replication hook so the other copy can be updated.
+// Writes: run on the primary target node in a transaction (falling back to the
+// row's other copy if the primary target is down), then hand off to the
+// replication + recovery hook so the replica stays or becomes consistent.
 // ---------------------------------------------------------------------------
+async function writeWithFallback(borough, fn) {
+  const primary = writeTarget(borough);
+  try {
+    const res = await db.withTransaction(primary, fn);
+    return { res, target: primary };
+  } catch (err) {
+    if (!db.isNodeDown(err)) throw err;
+    const secondary = replicaOf(primary, borough);
+    console.warn(`[rides] Primary target Node ${primary} unreachable; failing over write to Node ${secondary}`);
+    const res = await db.withTransaction(secondary, fn);
+    return { res, target: secondary };
+  }
+}
+
 async function replicate(op, ride, sourceNode) {
   try {
     await replication.afterWrite({ op, ride, sourceNode, replicaNode: replicaOf(sourceNode, ride.pickup_borough) });
@@ -145,8 +160,7 @@ async function replicate(op, ride, sourceNode) {
 }
 
 async function insertRide(data) {
-  const target = writeTarget(data.pickup_borough);
-  const rideId = await db.withTransaction(target, async (conn) => {
+  const { res: rideId, target } = await writeWithFallback(data.pickup_borough, async (conn) => {
     const [res] = await conn.query(
       `INSERT INTO rides (pickup_datetime, pickup_borough, pickup_zone, trip_distance, fare_amount, payment_type)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -163,8 +177,7 @@ async function updateRide(id, data) {
   return withLock(id, async () => {
     const { ride: current } = await getRide(id);
     if (!current) return null;
-    const target = writeTarget(current.pickup_borough);
-    const updated = await db.withTransaction(target, async (conn) => {
+    const { res: updated, target } = await writeWithFallback(current.pickup_borough, async (conn) => {
       const [res] = await conn.query(
         `UPDATE rides SET pickup_datetime = ?, pickup_zone = ?, trip_distance = ?, fare_amount = ?, payment_type = ?
          WHERE ride_id = ?`,
@@ -183,8 +196,7 @@ async function deleteRide(id) {
   return withLock(id, async () => {
     const { ride: current } = await getRide(id);
     if (!current) return null;
-    const target = writeTarget(current.pickup_borough);
-    const deleted = await db.withTransaction(target, async (conn) => {
+    const { res: deleted, target } = await writeWithFallback(current.pickup_borough, async (conn) => {
       const [res] = await conn.query('DELETE FROM rides WHERE ride_id = ?', [+id]);
       await testDelay();
       return res.affectedRows > 0;
