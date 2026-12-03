@@ -1,120 +1,341 @@
-# STADVDB MCO2 – Group 10 web app
+# STADVDB MCO2 – Group 10
 
-One Node.js + Express app. The **same code runs on all 3 nodes**; only `.env` changes (`NODE_ID=1/2/3`).
+A distributed database web application for NYC taxi ride records, implemented using Node.js, Express, and MySQL across three database nodes.
 
-## What it does
-- **Search** rides by ID, borough, zone, payment type, date range (paged)
-- **Add / edit / delete** rides (borough is locked after creation because it decides which node holds the row)
-- **Reports**: rides, total/avg fare and avg distance by borough, payment type and month
-- **Status** (team/demo page): which nodes are online, row counts, and a switch for the transaction isolation level
+The same application code runs on all three nodes. Each node is configured through its own `.env` file using a different `NODE_ID`.
 
-## Distributed design (already built)
-| Node | Holds |
-|---|---|
-| Node 1 (central) | all rows |
-| Node 2 | `pickup_borough = 'Manhattan'` |
-| Node 3 | every other borough |
+## 1. System Architecture
 
-- **Transparency:** pages never pick a node. `src/router.js` and `src/rides.js` decide:
-  - Search with a borough → that borough's fragment node (fallback: Node 1)
-  - Search without a borough, ride lookups, reports → Node 1 (fallback: Node 2 + Node 3 combined)
-- **Writes:** run on the node the user is connected to if it holds that row, otherwise on Node 1 (falling back to the row's other copy if the primary target is down), inside a transaction at the chosen isolation level.
-- **New IDs:** start at 50,000,000; each app-node → target-node path gets its own offset (step 10), so IDs never collide.
-- **Recovery:** when a replica node is down, `src/replication.js` logs the missed write in `replication_log` (`PENDING`) and replays it automatically (`APPLIED`) when the node comes back online.
-- The small grey footer shows which node answered. It's there for the demo; remove it if you want full transparency.
+The system consists of three MySQL nodes:
 
-## What Members 2 and 3 add
-Everything goes in **`src/replication.js` → `afterWrite()`**, called after every committed insert/update/delete with the row, the node it was written on, and the node that still needs it.
-- Member 2: apply the change to the replica node (and any locking/concurrency strategy)
-- Member 3: if the replica is down, keep the change and replay it when the node comes back
+| Node | Role | Data stored |
+|---|---|---|
+| Node 1 | Central | All ride records |
+| Node 2 | Manhattan fragment | Records where `pickup_borough = 'Manhattan'` |
+| Node 3 | Other boroughs fragment | Records from all other boroughs |
 
-## Files
+Node 1 stores the complete dataset, while Nodes 2 and 3 contain non-overlapping horizontal fragments. Each ride is stored on the central node and its corresponding owner fragment.
+
+The expected distribution is:
+
+- Node 1: 20,000 rows
+- Node 2: 10,000 rows
+- Node 3: 10,000 rows
+
+## 2. Application Features
+
+- Search rides by ID, borough, zone, payment type, and date range.
+- Add, update, and delete ride records.
+- Generate reports showing ride counts, total and average fares, and average distances.
+- View node availability, row counts, transaction isolation settings, and replication logs.
+- Run concurrency and failure/recovery simulations through the `/simulate` page.
+
+## 3. Distributed Database Design
+
+### Data access and fragmentation
+
+The application routes database operations according to the ride's borough and the node responsible for its data.
+
+- Borough-specific searches are directed to the corresponding fragment, with a central-node fallback.
+- Searches without a borough filter, individual ride lookups, and reports use the central node, with fallback behavior where applicable.
+- A ride's borough determines which fragment owns its record.
+
+This allows users to interact with the application without manually selecting a database node.
+
+### Write routing
+
+Writes are performed on the node that owns the ride when possible. Otherwise, the application uses the central node or an available copy as a fallback.
+
+New ride IDs begin at 50,000,000. Separate offsets are used for different application-node paths to reduce ID collisions.
+
+## 4. Replication Strategy
+
+The system uses an update-anywhere replication model with partitioned ownership.
+
+Every ride has two copies:
+
+1. Its central copy on Node 1.
+2. Its owner-fragment copy on Node 2 or Node 3.
+
+After a successful insert, update, or delete, the application attempts to replicate the change to the other copy.
+
+### Replication operations
+
+- **Insert and update:** Use `INSERT ... ON DUPLICATE KEY UPDATE` to apply the complete ride record.
+- **Delete:** Remove the corresponding ride using its `ride_id`.
+- **Idempotency:** Reapplying an insert/update or delete is safe, which supports retry and recovery.
+
+Replication is performed after the local database transaction commits. It is not a distributed two-phase commit: a local write can remain committed even if replication to the other node fails.
+
+## 5. Concurrency Control and Isolation
+
+### Global locking
+
+The application uses MySQL named locks through `GET_LOCK()` on Node 1 to coordinate writes affecting the same ride.
+
+- The lock is identified by `ride:<ride_id>`.
+- Updates and deletes acquire the lock before modifying a ride.
+- The lock is held through replication and released afterward.
+- Writers modifying different rides can proceed independently.
+- If Node 1 is unreachable, writes can proceed without the global lock to preserve availability. However, global write ordering is not guaranteed during that period.
+
+Inserts use independently generated IDs and do not acquire the per-ride global lock.
+
+### Transaction isolation
+
+The default isolation level is `REPEATABLE READ`.
+
+The application supports:
+
+- `READ UNCOMMITTED`
+- `READ COMMITTED`
+- `REPEATABLE READ`
+- `SERIALIZABLE`
+
+The isolation level can be changed through the Status page or the `/status/isolation` endpoint. Changes apply to new transactions handled by that application process. Setting `ISOLATION_LEVEL` in `.env` configures the default after restart.
+
+The selected isolation level controls transaction read behavior. The global lock provides additional coordination for concurrent updates and deletes across nodes.
+
+## 6. Failure and Recovery
+
+The system uses a durable replication log stored in a table named `replication_log`.
+
+When a replica is unreachable and a write cannot be replicated:
+
+1. The local write remains committed.
+2. The application records the missed operation in `replication_log` with a `PENDING` status.
+3. The log stores the operation, ride ID, payload, source node, and target node.
+4. A recovery worker periodically checks for pending replication entries.
+5. When the target node becomes available, the worker reconciles the target using the current committed state on the source node.
+6. The log entry is marked `APPLIED` after successful replication.
+
+Recovery is designed to apply the latest committed state instead of blindly replaying potentially outdated row values. This helps prevent an older queued operation from overwriting a newer version.
+
+The recovery worker runs periodically, with a default interval of three seconds.
+
+### Recovery limitations
+
+- Pending logs are stored on the source node, so they cannot be accessed while that source node itself is unavailable.
+- If Node 1 is unavailable, global locking is bypassed to preserve write availability. Concurrent writes during this period may not have global serialization.
+- Non-connectivity replay errors can eventually mark an entry as `FAILED`, requiring further investigation or manual handling.
+
+## 7. Project Structure
+
+```text
+server.js
+.env.example
+package.json
+package-lock.json
+
+deploy/
+  install.sh
+  mco2-app.service
+
+sql/
+  00_extract_dataset.sql
+  01_setup_ids.sql
+  02_setup_recovery.sql
+
+src/
+  config.js
+  db.js
+  replication.js
+  rides.js
+  router.js
+  simulate.js
+
+test/
+  cases.js
+  recovery.js
+  throughput.js
+
+views/
+  error.ejs
+  form.ejs
+  reports.ejs
+  rides.ejs
+  simulate.ejs
+  status.ejs
+  partials/
 ```
-server.js            routes + form validation
-src/config.js        reads .env
-src/db.js            one connection pool per node, transactions, isolation level, health check
-src/router.js        fragmentation rule + which node to read/write
-src/rides.js         search / get / reports / insert / update / delete
-src/replication.js   hook for replication + recovery (Members 2 & 3)
-views/               EJS pages
-sql/01_setup_ids.sql run once per node
-deploy/              systemd service file
-```
 
-## Deploy on a CCS Cloud node (do this on all 3)
-In the Proxmox console of the node, as root:
+## 8. Deployment
+
+The same application is deployed on all three CCS Cloud nodes. Each node uses a different node ID.
+
+### Requirements
+
+- Node.js
+- MySQL
+- Git
+- Network connectivity between the database nodes
+
+### Installation
+
+On each node, clone the repository and run the installation script with the appropriate node ID:
 
 ```bash
 apt install -y git
-git clone <your repo url> /root/mco2-app
-bash /root/mco2-app/deploy/install.sh 1     # use 2 on Node 2, 3 on Node 3
+git clone <repository-url> /root/mco2-app
+
+# Node 1
+bash /root/mco2-app/deploy/install.sh 1
+
+# Node 2
+bash /root/mco2-app/deploy/install.sh 2
+
+# Node 3
+bash /root/mco2-app/deploy/install.sh 3
 ```
-The script installs Node.js, the packages, writes `.env`, runs `sql/01_setup_ids.sql`, and starts the app as a service.
 
-Open: Node 1 http://103.231.240.136:10079 · Node 2 :10080 · Node 3 :10081
+The installation script configures the application, installs dependencies, and starts the application as a systemd service.
 
-Update after code changes: `cd /root/mco2-app && git pull && npm install && systemctl restart mco2-app`
-Logs: `journalctl -u mco2-app -f`
+### Application URLs
 
-## Run locally (for development)
-Create `.env` from `.env.example` using the public address and forwarded ports
-(`NODE1_HOST=103.231.240.136`, `NODE1_PORT=61078`, Node 2 `61079`, Node 3 `61080`) and `PORT=3000`, then:
+| Node | URL |
+|---|---|
+| Node 1 | `http://103.231.240.136:10079` |
+| Node 2 | `http://103.231.240.136:10080` |
+| Node 3 | `http://103.231.240.136:10081` |
+
+### Updating the application
+
+After pulling changes on a node:
+
+```bash
+cd /root/mco2-app
+git pull
+npm install
+systemctl restart mco2-app
+```
+
+To view application logs:
+
+```bash
+journalctl -u mco2-app -f
+```
+
+## 9. Local Development
+
+Clone the repository and install dependencies:
+
 ```bash
 npm install
-npm start      # http://localhost:3000
 ```
 
+Create a local `.env` file based on `.env.example`. Configure the database connection details and use the forwarded database ports when connecting from a local machine.
 
-## Concurrency control and replication
+Example local settings:
 
-### Replication
-`src/replication.js` → `afterWrite({ op, ride, sourceNode, replicaNode })` is called after every committed insert, update or delete, while the row's global lock is still held. It applies the same change to the other copy of the ride, in a transaction on `replicaNode`:
+```env
+NODE_ID=1
+PORT=3000
+DB_USER=ddb
+DB_PASS=<database-password>
 
-- `insert` / `update`: `INSERT ... ON DUPLICATE KEY UPDATE` with the full row (never deltas)
-- `delete`: `DELETE ... WHERE ride_id = ?` (deleting a missing row counts as success)
+NODE1_HOST=103.231.240.136
+NODE1_PORT=61078
+NODE1_DB=mco2
 
-The operation is idempotent, so it is safe to retry or replay. If it throws, the original write stays committed and the user sees a warning.
+NODE2_HOST=103.231.240.136
+NODE2_PORT=61079
+NODE2_DB=mco2
 
-**Model:** multi-master (update-anywhere) with partitioned ownership.
-- Node 1 holds every ride; Node 2 owns Manhattan and Node 3 owns the other boroughs. Every ride therefore has exactly two copies: the central copy and its owner fragment.
-- A write runs first on the node the user is connected to if that node holds the ride, otherwise on Node 1, and is then replicated to the other copy (`writeTarget` and `replicaOf` in `src/router.js`).
-- Replication happens in the same request, right after the local commit. It is not two-phase commit: if the replica write fails, the local commit stays.
+NODE3_HOST=103.231.240.136
+NODE3_PORT=61080
+NODE3_DB=mco2
 
-### Global concurrency control
-`src/db.js` → `withGlobalLock(rideId, fn, timeoutSec = 10)` takes a per-ride named lock (`GET_LOCK('ride:<id>')`) on **Node 1**, through a separate connection pool.
+ISOLATION_LEVEL=REPEATABLE READ
+```
 
-- `updateRide` and `deleteRide` (`src/rides.js`) take the lock, re-read the current row, commit, replicate, and only then release it. Writers of the same ride are serialized across all nodes; writers of different rides do not wait for each other.
-- A writer that cannot get the lock within 10 seconds gets an error and nothing is applied.
-- If Node 1 is unreachable, the write runs without the lock so the other nodes stay available. Global ordering is not guaranteed during that time.
-- Inserts take no lock, because each path generates IDs from its own offset.
+Start the application:
 
-### Isolation level
-The default is **REPEATABLE READ**. It can be changed per node on the Status page (or `POST /status/isolation`); a restart resets it. In our tests, REPEATABLE READ had the same write throughput as the weaker levels, with no dirty or non-repeatable reads, and about 26% more write throughput than SERIALIZABLE. The isolation level only affects what readers see and what writers cost; consistency between the copies comes from the global lock.
+```bash
+npm start
+```
 
-### Experiment settings (`.env`)
-| Variable | Meaning |
+The application will be available at `http://localhost:3000`.
+
+Never commit the actual `.env` file or database credentials.
+
+## 10. Simulators and Test Scripts
+
+### Browser-based simulator
+
+Open `/simulate` through the deployed application to run the concurrency and failure/recovery scenarios.
+
+**Concurrency cases:**
+
+1. Concurrent reads of the same data item.
+2. A write operation concurrent with reads of the same data item.
+3. Concurrent writes to the same data item.
+
+The simulator allows different write variants and isolation levels to be selected.
+
+**Failure and recovery cases:**
+
+1. Central node failure while a fragment node continues writing.
+2. Central node recovery and replication replay.
+3. Fragment node failure while the central node continues writing.
+4. Fragment node recovery and replication replay.
+
+The simulator displays operation timelines, replication log entries, and final data consistency across the nodes.
+
+### Automated test scripts
+
+The repository includes three test scripts:
+
+| Script | Purpose |
 |---|---|
-| `USE_GLOBAL_LOCK` | `true` by default. `false` turns the global lock off, to demonstrate what happens without it |
-| `TEST_DELAY_MS` | Holds each write's transaction open for this many milliseconds so concurrent operations overlap predictably. Use `3000` for the concurrency demos and `0` for normal use and throughput tests |
+| `test/cases.js` | Concurrency and replication tests across the supported isolation levels |
+| `test/recovery.js` | Failure and recovery scenarios across the central and fragment nodes |
+| `test/throughput.js` | Read/write throughput, latency, and anomaly measurements |
 
-Restart the service after changing `.env`: `systemctl restart mco2-app`.
+Run scripts from the repository root using a correctly configured `.env` file:
 
-### Simulator and tests
-- **`/simulate`** page (`src/simulate.js`, `views/simulate.ejs`): runs the three cases in the browser against the live nodes and shows each node's final value and whether the copies agree.
-  - Case 1: concurrent reads of the same ride
-  - Case 2: a write (update or delete) with concurrent reads
-  - Case 3: concurrent writes to the same ride
-- **`test/cases.js`**: all cases at all four isolation levels, three runs each. Results are appended to `test/results.jsonl`.
-- **`test/throughput.js`**: a mixed read/write load per isolation level. Results are appended to `test/throughput.jsonl`.
-- Run the scripts from the repo root with a `.env` that uses the public host and forwarded ports (see "Run locally"). `APP1_URL`, `APP2_URL` and `APP3_URL` override the app addresses. They use `node:http` because the built-in `fetch` refuses port 10080.
-- **Consistency check:** Node 1 and the ride's owner fragment hold the identical row (or both lack it), and the other fragment holds no copy.
+```bash
+node test/cases.js
+node test/recovery.js
+node test/throughput.js
+```
 
-### Recovery (open work)
-Replication currently assumes the replica node is up. If it is down, the change exists only on the node where it was written, and the copies stay different until someone repairs them. Recovery should:
+The scripts can generate JSONL result files in the `test/` directory when executed.
 
-1. Record each missed change durably when the replica write fails (for example a log table on the source node), not only in memory.
-2. Replay it once the node is back (periodic retry, health check or start-up).
-3. Replay safely: in order per ride, under that ride's global lock, applying the ride's current row from the source node and removing the log entry only after the replica write succeeds.
-4. Be tested with a node's MySQL service stopped (not just the web app), covering a fragment node down, Node 1 down, a node failing mid-write, and a long outage with many queued changes.
+The recovery test harness supports simulated failure mode by default. Its manual and SSH modes can be used for actual MySQL service shutdown tests when properly configured.
 
-The hook for this is `afterWrite()` in `src/replication.js`.
+For throughput testing, set `TEST_DELAY_MS=0` on all application nodes and restart the services before running the benchmark.
+
+### Validation performed
+
+The browser-based simulators were used to validate the required concurrency and recovery scenarios.
+
+- Each of the three concurrency case types was executed three times.
+- Each recovery scenario was executed three times for both Manhattan and Brooklyn.
+- The isolation-level behavior was compared using all four supported levels.
+- The final status check showed all three nodes online and zero pending replication writes.
+
+The recovery simulations used application-level failure simulation. They should not be interpreted as actual MySQL service shutdown tests.
+
+## 11. Configuration Reference
+
+| Variable | Description |
+|---|---|
+| `NODE_ID` | Identifies the application node (1, 2, or 3) |
+| `PORT` | Application server port |
+| `DB_USER` | MySQL application username |
+| `DB_PASS` | MySQL application password |
+| `NODE1_HOST` / `NODE1_PORT` | Central database connection |
+| `NODE2_HOST` / `NODE2_PORT` | Manhattan database connection |
+| `NODE3_HOST` / `NODE3_PORT` | Other-boroughs database connection |
+| `ISOLATION_LEVEL` | Default transaction isolation level |
+| `USE_GLOBAL_LOCK` | Enables or disables global write locking |
+| `TEST_DELAY_MS` | Artificial write delay used for concurrency demonstrations |
+
+## 12. Known Limitations
+
+- Replication is asynchronous relative to the local transaction commit; a replica may temporarily lag behind its source.
+- The global lock depends on Node 1 and is bypassed when Node 1 is unreachable.
+- Recovery logs are stored on the source node.
+- Application-level failure simulation does not fully reproduce all failure conditions associated with an actual database service or machine outage.
+- Throughput and latency measurements depend on the environment and test configuration.
+
